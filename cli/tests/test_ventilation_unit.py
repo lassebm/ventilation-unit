@@ -21,6 +21,15 @@ class RegisterParsingTest(unittest.TestCase):
         self.assertFalse(register.writable)
         self.assertTrue(register.force_required)
 
+    def test_registers_without_effect_require_force(self):
+        for addr in (0x80, 0x81, 0x82, 0x83):
+            register = vu.parse_register(hex(addr))
+
+            self.assertEqual(register.name, f"unused_{addr:02x}")
+            self.assertTrue(register.force_required)
+            with self.assertRaisesRegex(vu.VentError, "use --force"):
+                vu.coerce_write_value(register, 20, force=False, raw=True)
+
     def test_parse_number_rejects_non_finite_values(self):
         with self.assertRaisesRegex(argparse.ArgumentTypeError, "finite"):
             vu.parse_number("nan")

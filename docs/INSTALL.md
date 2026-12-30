@@ -18,6 +18,13 @@ ESP32 with a USB host interface (a plain GPIO `uart` cannot drive the CP210x
 modem-control lines that reset the STM32 into application mode). See
 [HARDWARE.md](HARDWARE.md).
 
+The component resets the controller once when the ESP32 boots, and again each
+time the USB serial bridge is plugged in. A reset restarts the fans, so it is
+not repeated when the connection is lost: the component keeps probing the
+controller and reconnects as soon as it answers. Only if it stays silent does
+the component reset it again, at most once a minute at first and then less and
+less often, down to once an hour.
+
 ## Flash and configure
 
 Start from [`../esphome/ventilation-unit.yaml`](../esphome/ventilation-unit.yaml),

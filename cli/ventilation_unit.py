@@ -72,7 +72,6 @@ DECODE_DISPLAY_KEYS = (
     "state",
     "present",
     "polarity",
-    "delay_ticks",
 )
 
 
@@ -235,9 +234,10 @@ REGISTERS = [
     ),
     Register(
         0x83,
-        "fan_output_change_delay",
+        "unused_83",
         "R/W",
-        "fan output delay in update ticks",
+        "persisted; reloads a countdown nothing reads, no effect on outputs",
+        force_required=True,
     ),
     Register(
         0x90,
@@ -486,8 +486,6 @@ def decode_value(reg: int, value: int, ppr: int) -> dict[str, float | int | str]
         decoded["threshold_c"] = value
     elif reg == 0x72:
         decoded["threshold_percent"] = value
-    elif reg == 0x83:
-        decoded["delay_ticks"] = value
     elif reg == 0x90:
         decoded["state"] = "override" if value else "normal"
     elif reg == 0xFF:
