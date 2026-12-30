@@ -112,6 +112,13 @@ set the bypass as an override on every boot, even with a panel connected.
   damper.
 - **Filter reset** — reset the filter counter with the filter-reset button on
   `ventilation_unit`, or from the physical panel.
+- **Controller factory reset** — the optional `controller_factory_reset` button
+  restores the controller's own compiled defaults (see the register map in
+  [PROTOCOL.md](PROTOCOL.md)). The entity is disabled by default, so enable it in
+  Home Assistant first, and it needs edit mode. These are the firmware's
+  defaults, not the values your unit was delivered with, so note your speed
+  setpoints and thresholds first. It also clears the filter runtime counter and
+  restarts the controller, which restarts the fans. It does not touch the ESP32.
 - **Filter life** — the optional `filter_life_remaining` (%) and
   `filter_remaining_hours` sensors are computed from the controller's own filter
   runtime and replacement interval, so they reach 0 exactly when the controller

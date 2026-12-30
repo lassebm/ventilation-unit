@@ -141,6 +141,133 @@ async def test_filter_reset_button(rig):
     assert rig.unit.commits >= 1
 
 
+async def test_controller_factory_reset(rig):
+    """The button marks the controller's config block blank, commits that and resets the
+    controller, which then boots with its firmware defaults; and it needs edit mode."""
+    n = rig.node
+    assert n.info("controller_factory_reset").disabled_by_default
+    assert not n.info("filter_replacement_reset").disabled_by_default
+    rig.unit.set(0x11, 300)
+    await n.wait_for("inflow_speed_1", close(30.0), timeout=8)
+    await n.wait_for("filter_runtime", close(1000.0))
+
+    n.button("controller_factory_reset")
+    await n.wait_log("Ignoring controller factory reset")
+    assert (0xFF, 0xFFFF) not in rig.unit.writes
+
+    n.switch("edit_mode", True)
+    await n.wait_for("edit_mode", True)
+    commits = rig.unit.commits
+    n.button("controller_factory_reset")
+    await wait_until(lambda: len(n.log_lines("Modem lines: DTR=1 RTS=0")) >= 2)
+    assert (0xFF, 0xFFFF) in rig.unit.writes
+    assert rig.unit.commits == commits + 1
+    rig.unit.reset()  # a pty has no reset line, so stand in for it
+
+    await wait_until(lambda: connects(n) >= 2, timeout=10)
+    await n.wait_for("inflow_speed_1", close(40.0))
+    await n.wait_for("filter_runtime", close(0.0))
+    assert n.state("firmware_version") == "2.4"
+    assert rig.unit.regs[0xFF] == 0x0204
+
+
+async def test_factory_reset_pressed_twice_runs_once(rig):
+    n = rig.node
+    await n.wait_for("firmware_version", "2.4", timeout=8)
+    n.switch("edit_mode", True)
+    await n.wait_for("edit_mode", True)
+    n.button("controller_factory_reset")
+    n.button("controller_factory_reset")
+    await wait_until(lambda: len(n.log_lines("Modem lines: DTR=1 RTS=0")) >= 2)
+    rig.unit.reset()
+    await wait_until(lambda: connects(n) >= 2, timeout=10)
+    await asyncio.sleep(2)
+    assert rig.unit.writes.count((0xFF, 0xFFFF)) == 1
+    assert len(n.log_lines("Modem lines: DTR=1 RTS=0")) == 2
+
+
+async def test_factory_reset_aborts_if_the_marker_did_not_arrive(rig):
+    """The marker write has no reply, so it is read back: without it there is no commit and no
+    restart."""
+    n = rig.node
+    await n.wait_for("firmware_version", "2.4", timeout=8)
+    n.switch("edit_mode", True)
+    await n.wait_for("edit_mode", True)
+    commits = rig.unit.commits
+    rig.unit.ignore_writes.add(0xFF)
+    n.button("controller_factory_reset")
+    await n.wait_log("Controller factory reset aborted")
+    await asyncio.sleep(1)
+    assert rig.unit.commits == commits
+    assert len(n.log_lines("Modem lines: DTR=1 RTS=0")) == 1
+    assert not n.log_lines("blank config marker")
+
+
+@pytest.mark.parametrize("verify_reply", [None, 0x0204], ids=["lost", "wrong"])
+async def test_factory_reset_with_a_bad_marker_readback_lets_it_revert(
+    rig, verify_reply
+):
+    """The marker arrived but its read-back was lost or wrong, so nothing was committed. The
+    component then stays quiet until the controller has reverted the marker by itself, and
+    reconnects without a restart."""
+    n = rig.node
+    await n.wait_for("firmware_version", "2.4", timeout=8)
+    n.switch("edit_mode", True)
+    await n.wait_for("edit_mode", True)
+    commits = rig.unit.commits
+    rig.unit.reply_once[0xFF] = verify_reply
+    n.button("controller_factory_reset")
+    await n.wait_log("waiting for it to revert", timeout=10)
+    assert rig.unit.regs[0xFF] == 0xFFFF
+    await wait_until(lambda: connects(n) >= 2, timeout=30)
+    assert rig.unit.regs[0xFF] == 0x0204
+    assert rig.unit.commits == commits
+    assert len(n.log_lines("Modem lines: DTR=1 RTS=0")) == 1
+    assert not n.log_lines("it needs a restart")
+
+
+async def test_factory_reset_without_commit_answer_still_restarts(rig):
+    """If the commit goes unanswered, the controller is restarted anyway: that applies the
+    defaults if the marker was saved and drops it from RAM if it was not."""
+    n = rig.node
+    await n.wait_for("firmware_version", "2.4", timeout=8)
+    n.switch("edit_mode", True)
+    await n.wait_for("edit_mode", True)
+    rig.unit.ignore_reads.add(0x60)
+    n.button("controller_factory_reset")
+    await n.wait_log("No answer to the factory reset's commit", timeout=8)
+    await wait_until(lambda: len(n.log_lines("Modem lines: DTR=1 RTS=0")) >= 2)
+
+
+async def test_factory_reset_that_did_not_restart_is_not_reported_as_done(rig):
+    """A controller that still answers the version register with the blank marker has not
+    restarted: no version 255.255, a warning instead."""
+    n = rig.node
+    await n.wait_for("firmware_version", "2.4", timeout=8)
+    n.switch("edit_mode", True)
+    await n.wait_for("edit_mode", True)
+    n.button("controller_factory_reset")
+    # No rig.unit.reset(): the reset never reaches the controller.
+    await n.wait_log("still holds a blank config marker", timeout=10)
+    assert n.state("firmware_version") == "2.4"
+    assert connects(n) == 1
+
+
+async def test_factory_reset_is_refused_while_disconnected(rig):
+    n = rig.node
+    await n.wait_for("firmware_version", "2.4", timeout=8)
+    n.switch("edit_mode", True)
+    await n.wait_for("edit_mode", True)
+    rig.unit.responding = False
+    await n.wait_log("did not answer register", timeout=8)
+    n.button("controller_factory_reset")
+    await n.wait_log("because the controller is not connected")
+    rig.unit.responding = True
+    await wait_until(lambda: connects(n) >= 2, timeout=15)
+    await asyncio.sleep(1.5)
+    assert (0xFF, 0xFFFF) not in rig.unit.writes
+
+
 async def test_reset_pulses_dtr_with_rts_low(rig):
     """The controller's reset per the CP210X wiring: DTR high pulls NRST low while RTS stays low
     (BOOT0 low, so it boots the application), then both low; the version is read after that.

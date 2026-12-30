@@ -37,6 +37,7 @@ class VentilationUnitComponent final : public PollingComponent, public uart::UAR
     this->filter_replacement_interval_number_ = number;
   }
   void set_filter_replacement_reset_button(button::Button *button) { this->filter_replacement_reset_button_ = button; }
+  void set_controller_factory_reset_button(button::Button *button) { this->controller_factory_reset_button_ = button; }
   void set_freeze_protection_threshold_number(number::Number *number) {
     this->freeze_protection_threshold_number_ = number;
   }
@@ -64,6 +65,9 @@ class VentilationUnitComponent final : public PollingComponent, public uart::UAR
   }
 
   void queue_write(uint8_t reg, uint16_t value);
+  // Restore the controller's compiled defaults (docs/PROTOCOL.md, "Factory reset"): mark its
+  // config block blank, commit that, and reset it so it boots and rewrites the defaults.
+  void factory_reset();
   void set_edit_mode(bool enabled);
 
  protected:
@@ -76,6 +80,7 @@ class VentilationUnitComponent final : public PollingComponent, public uart::UAR
     WAIT_VERSION,
     WAIT_REFRESH,
     WAIT_WRITE,
+    WAIT_FACTORY_RESET_VERIFY,
     WAIT_SAVE,
     WAIT_FILTER_RUNTIME_READBACK,
   };
@@ -107,6 +112,8 @@ class VentilationUnitComponent final : public PollingComponent, public uart::UAR
   static constexpr uint8_t REG_FREEZE_PROTECTION_THRESHOLD = 0x70;
   static constexpr uint8_t REG_HUMIDITY_BOOST_THRESHOLD = 0x72;
   static constexpr uint8_t REG_VERSION = 0xFF;
+  // Written to REG_VERSION, which doubles as the config block's validity marker.
+  static constexpr uint16_t CONFIG_BLOCK_BLANK = 0xFFFF;
   static constexpr uint32_t INTER_BYTE_DELAY_MS = 2;
   static constexpr uint32_t RESPONSE_TIMEOUT_MS = 2000;
   static constexpr uint32_t RESET_PULSE_MS = 400;
@@ -166,6 +173,7 @@ class VentilationUnitComponent final : public PollingComponent, public uart::UAR
   sensor::Sensor *filter_remaining_hours_sensor_{nullptr};
   number::Number *filter_replacement_interval_number_{nullptr};
   button::Button *filter_replacement_reset_button_{nullptr};
+  button::Button *controller_factory_reset_button_{nullptr};
   number::Number *freeze_protection_threshold_number_{nullptr};
   number::Number *humidity_boost_threshold_number_{nullptr};
   std::array<number::Number *, SETPOINT_COUNT> inflow_speed_setpoint_numbers_{};
@@ -181,6 +189,8 @@ class VentilationUnitComponent final : public PollingComponent, public uart::UAR
   bool transport_was_ready_{false};
   // A commit went unanswered: send it again once the controller answers, so the write is saved.
   bool commit_pending_{false};
+  // A blank config marker was already given the time to revert (or is known to be committed).
+  bool blank_marker_waited_{false};
   uint32_t next_connect_attempt_{0};
   State state_{State::IDLE};
   uint32_t deadline_{0};
@@ -216,7 +226,9 @@ class VentilationUnitComponent final : public PollingComponent, public uart::UAR
 
   void begin_send_();
   void handle_sending_();
-  void start_app_reset_();
+  // `recovery` resets are the ones spaced out; a reset the user asked for is not counted.
+  void start_app_reset_(bool recovery = true);
+  void finish_factory_reset_();
   void handle_reset_high_wait_();
   void handle_reset_low_wait_();
   void handle_startup_wait_();
@@ -265,7 +277,11 @@ class VentilationUnitComponent final : public PollingComponent, public uart::UAR
   void start_register_read_(uint8_t reg, State wait_state);
   void start_register_write_(uint8_t reg, uint16_t value, State wait_state = State::WAIT_WRITE);
   void handle_write_();
+  void handle_factory_reset_verify_();
   void handle_save_();
+  bool factory_reset_in_flight_() const {
+    return this->current_command_.reg == REG_VERSION && this->current_command_.value == CONFIG_BLOCK_BLANK;
+  }
   void handle_filter_runtime_readback_();
   void queue_command_(Command command);
   void start_next_command_();

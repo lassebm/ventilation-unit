@@ -11,6 +11,7 @@ from esphome.components import (
 )
 import esphome.config_validation as cv
 from esphome.const import (
+    CONF_DISABLED_BY_DEFAULT,
     CONF_HUMIDITY,
     CONF_ID,
     CONF_TEMPERATURE,
@@ -59,6 +60,8 @@ CONF_HUMIDITY_BOOST_THRESHOLD = "humidity_boost_threshold"
 CONF_INFLOW_SPEED_SETPOINTS = "inflow_speed_setpoints"
 CONF_OUTFLOW_SPEED_SETPOINTS = "outflow_speed_setpoints"
 CONF_FIRMWARE_VERSION = "firmware_version"
+# Not "factory_reset": that is ESPHome's own component, which wipes the ESP's preferences.
+CONF_CONTROLLER_FACTORY_RESET = "controller_factory_reset"
 
 CONF_STANDBY = "standby"
 CONF_SPEED_1 = "speed_1"
@@ -199,6 +202,12 @@ CONFIG_SCHEMA = (
                 icon=ICON_RESTART,
                 entity_category=ENTITY_CATEGORY_CONFIG,
             ),
+            # It wipes the setpoints and the filter counter, so it has to be enabled on purpose.
+            cv.Optional(
+                CONF_CONTROLLER_FACTORY_RESET
+            ): button.factory_reset_button_schema(button.ApplyButton).extend(
+                {cv.Optional(CONF_DISABLED_BY_DEFAULT, default=True): cv.boolean}
+            ),
             cv.Optional(CONF_FREEZE_PROTECTION_THRESHOLD): number.number_schema(
                 number.ApplyNumber,
                 unit_of_measurement=UNIT_CELSIUS,
@@ -274,6 +283,11 @@ async def to_code(config):
         CONF_FILTER_REPLACEMENT_RESET,
         var.set_filter_replacement_reset_button,
         apply=f"queue_write({REG_FILTER_REPLACEMENT_RESET}, 1)",
+    )
+    await buttons(
+        CONF_CONTROLLER_FACTORY_RESET,
+        var.set_controller_factory_reset_button,
+        apply="factory_reset()",
     )
 
     # Numbers are written in display units; the hub scales them to raw register units.

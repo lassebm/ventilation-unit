@@ -106,6 +106,8 @@ ventilation_unit:
     name: Filter Replacement Interval
   filter_replacement_reset:
     name: Filter Replacement Reset
+  controller_factory_reset:
+    name: Controller Factory Reset
   freeze_protection_threshold:
     name: Freeze Protection Threshold
   humidity_boost_threshold:

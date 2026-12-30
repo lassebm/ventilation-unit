@@ -33,6 +33,7 @@ void VentilationUnitComponent::dump_config() {
   LOG_SENSOR("  ", "Filter remaining hours", this->filter_remaining_hours_sensor_);
   LOG_NUMBER("  ", "Filter replacement interval", this->filter_replacement_interval_number_);
   LOG_BUTTON("  ", "Filter replacement reset", this->filter_replacement_reset_button_);
+  LOG_BUTTON("  ", "Controller factory reset", this->controller_factory_reset_button_);
   LOG_NUMBER("  ", "Freeze protection threshold", this->freeze_protection_threshold_number_);
   LOG_NUMBER("  ", "Humidity boost threshold", this->humidity_boost_threshold_number_);
   LOG_TEXT_SENSOR("  ", "Firmware version", this->firmware_version_text_sensor_);
@@ -96,6 +97,9 @@ void VentilationUnitComponent::loop() {
     case State::WAIT_WRITE:
       this->handle_write_();
       return;
+    case State::WAIT_FACTORY_RESET_VERIFY:
+      this->handle_factory_reset_verify_();
+      return;
     case State::WAIT_SAVE:
       this->handle_save_();
       return;
@@ -113,6 +117,20 @@ void VentilationUnitComponent::queue_write(uint8_t reg, uint16_t value) {
     return;
   }
   this->queue_command_({reg, value});
+}
+
+void VentilationUnitComponent::factory_reset() {
+  if (!this->edit_mode_) {
+    ESP_LOGW(TAG, "Ignoring controller factory reset because edit mode is disabled");
+    return;
+  }
+  // Queued while the controller is unreachable, it would fire whenever the link came back.
+  if (!this->application_ready_) {
+    ESP_LOGW(TAG, "Ignoring controller factory reset because the controller is not connected");
+    return;
+  }
+  ESP_LOGW(TAG, "Controller factory reset requested");
+  this->queue_command_({REG_VERSION, CONFIG_BLOCK_BLANK});
 }
 
 void VentilationUnitComponent::set_edit_mode(bool enabled) {
@@ -195,15 +213,17 @@ void VentilationUnitComponent::handle_sending_() {
   }
 }
 
-void VentilationUnitComponent::start_app_reset_() {
+void VentilationUnitComponent::start_app_reset_(bool recovery) {
   ESP_LOGI(TAG, "Resetting ventilation controller into application");
   this->reset_attempted_ = true;
   this->failed_probes_ = 0;
   // The reset drops what was not committed, so there is nothing left to save.
   this->commit_pending_ = false;
-  this->last_reset_ = millis();
-  if (this->resets_in_row_ < UINT8_MAX)
-    this->resets_in_row_++;
+  if (recovery) {
+    this->last_reset_ = millis();
+    if (this->resets_in_row_ < UINT8_MAX)
+      this->resets_in_row_++;
+  }
   this->discard_available();
   // RTS low keeps BOOT0 low. DTR high asserts NRST low.
   this->set_modem_lines_(true, false);
@@ -238,6 +258,27 @@ void VentilationUnitComponent::handle_version_() {
   if (!this->read_u16_response_or_timeout_(REG_VERSION, &version))
     return;
 
+  if (version == CONFIG_BLOCK_BLANK) {
+    this->commit_pending_ = false;
+    this->status_set_warning();
+    if (!this->blank_marker_waited_) {
+      // The blank marker of a factory reset that was not committed (as far as known). The
+      // controller reverts uncommitted writes after 16 s without a byte from here, so stay quiet
+      // for longer than that and look again, rather than restart the fans for it.
+      ESP_LOGW(TAG, "Controller holds a blank config marker; waiting for it to revert that");
+      this->blank_marker_waited_ = true;
+      this->disconnect_(PROBE_RETRY_SLOW_MS);
+      return;
+    }
+    // The marker is committed, or survived the wait, and the controller has not restarted since
+    // (the reset did not reach it). Only a restart completes or undoes that, so ask for one as
+    // soon as the reset spacing allows instead of reporting version 255.255.
+    ESP_LOGW(TAG, "Controller still holds a blank config marker; it needs a restart");
+    this->failed_probes_ = PROBES_BEFORE_RESET;
+    this->mark_application_lost_();
+    return;
+  }
+
   ESP_LOGI(TAG, "Connected to ventilation firmware v%u.%u", version >> 8, version & 0xFF);
   if (this->firmware_version_text_sensor_ != nullptr) {
     char buffer[12];
@@ -245,6 +286,7 @@ void VentilationUnitComponent::handle_version_() {
     this->firmware_version_text_sensor_->publish_state(buffer);
   }
   this->application_ready_ = true;
+  this->blank_marker_waited_ = false;
   this->connected_since_ = millis();
   this->status_clear_warning();
   if (this->commit_pending_) {
@@ -379,14 +421,54 @@ void VentilationUnitComponent::start_register_write_(uint8_t reg, uint16_t value
 void VentilationUnitComponent::handle_write_() {
   if (!this->time_reached_(this->wait_until_))
     return;
+  if (this->factory_reset_in_flight_()) {
+    // A write has no reply. Committing without the marker would restart the controller and
+    // restore nothing, so read it back first.
+    this->start_register_read_(REG_VERSION, State::WAIT_FACTORY_RESET_VERIFY);
+    return;
+  }
   // Register writes only update RAM. Reading 0x60 is the firmware's flash
   // commit trigger, matching the official app's "Write Config" action.
   this->start_register_read_(REG_COMMIT_CONFIG_TO_FLASH, State::WAIT_SAVE);
 }
 
+void VentilationUnitComponent::handle_factory_reset_verify_() {
+  uint16_t marker;
+  if (!this->read_u16_response_or_timeout_(REG_VERSION, &marker))
+    return;
+  if (marker != CONFIG_BLOCK_BLANK) {
+    ESP_LOGW(TAG, "Controller factory reset aborted: the blank marker did not arrive (read 0x%04X)", marker);
+    this->current_command_ = {};
+    // Read it once more, as the version probe: if the marker did arrive and this reply was wrong,
+    // that probe finds it and waits for the controller to revert it.
+    this->start_register_read_(REG_VERSION, State::WAIT_VERSION);
+    return;
+  }
+  this->start_register_read_(REG_COMMIT_CONFIG_TO_FLASH, State::WAIT_SAVE);
+}
+
+// Restart the controller so it acts on (or drops) the blank marker. Anything queued behind the
+// factory reset, a second press included, must not run against the fresh defaults.
+void VentilationUnitComponent::finish_factory_reset_() {
+  this->current_command_ = {};
+  this->command_read_ = this->command_write_;
+  this->application_ready_ = false;
+  // If the marker is still there after this, it is committed: waiting would not revert it.
+  this->blank_marker_waited_ = true;
+  this->start_app_reset_(false);
+}
+
 void VentilationUnitComponent::handle_save_() {
   this->pump_response_();
   if (this->response_pos_ < 2 && this->timed_out_()) {
+    if (this->factory_reset_in_flight_()) {
+      // Unknown whether the blank marker reached flash. Restart the controller either way: that
+      // applies the defaults if it did, and discards the marker from RAM if it did not.
+      ESP_LOGW(TAG, "No answer to the factory reset's commit; restarting the controller to settle it");
+      this->status_set_warning();
+      this->finish_factory_reset_();
+      return;
+    }
     // The write sits uncommitted in the controller's RAM, and polling would keep it there. Commit
     // again on reconnect, so what the controller runs on is also what it has saved.
     this->commit_pending_ = true;
@@ -399,6 +481,13 @@ void VentilationUnitComponent::handle_save_() {
     // A commit repeated after a reconnect: read everything back rather than assume the write.
     this->commit_pending_ = false;
     this->start_refresh_();
+    return;
+  }
+  if (this->factory_reset_in_flight_()) {
+    // The blank marker is in flash. The controller only acts on it at boot, so reset it now; the
+    // reconnect that follows reads the version and every register back.
+    ESP_LOGI(TAG, "Restarting the controller to restore its firmware defaults");
+    this->finish_factory_reset_();
     return;
   }
   if (this->current_command_.reg == REG_FILTER_REPLACEMENT_RESET) {

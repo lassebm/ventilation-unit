@@ -4,7 +4,9 @@
   `FF 00 rr hh ll` (no reply, RAM only); reading 0x60 commits to flash and returns 0xFFFF; writing
   0x54 clears the filter runtime counter 0x53; unsupported reads return 0x0000 and writes to
   read-only or unsupported registers are ignored. The CP210X reset lines aren't modelled (a pty
-  has no modem lines).
+  has no modem lines), so a test calls `reset()` where the wire would reset the controller: it
+  reloads the committed config, or the firmware defaults if the block was committed blank
+  (0xFF = 0xFFFF).
 - `PanelSide` / `ControllerSide`: the 600-baud one-byte panel protocol, from the two ends the
   bridge sits between. The panel sends command bytes (mode bits 0-1, service reset bit 2, bypass
   bit 3); the controller answers with a status byte (bit 0 filter due, bit 1 alarm). The
@@ -23,6 +25,7 @@ import os
 from pathlib import Path
 import select
 import threading
+import time
 import tty
 
 # Firmware fallback defaults (docs/PROTOCOL.md register map) plus plausible runtime values.
@@ -51,8 +54,19 @@ DEFAULT_REGS: dict[int, int] = {
     0x55: 52560,  # 8760 h
     0x70: 3,
     0x72: 60,
+    0x80: 3540,
+    0x81: 3540,
+    0x82: 150,
+    0x83: 20,
     0xFF: 0x0204,
 }
+# What a commit saves to flash and a boot loads back (docs/PROTOCOL.md, "Saving configuration").
+PERSISTED_REGS = (
+    *range(0x10, 0x16),
+    *range(0x20, 0x26),
+    *(0x30, 0x31, 0x32, 0x53, 0x55, 0x70, 0x72, 0x80, 0x81, 0x82, 0x83, 0xFF),
+)
+CONFIG_BLOCK_BLANK = 0xFFFF
 # Registers a USB write changes (docs/PROTOCOL.md, access R/W or W). Others are ignored.
 WRITABLE_REGS = frozenset(
     [*range(0x10, 0x16), *range(0x20, 0x26), 0x30, 0x31, 0x32, 0x55, 0x70, 0x72]
@@ -120,12 +134,33 @@ class UnitSim:
     responding: bool = True
     # Registers whose reads go unanswered (e.g. 0x60, to withhold the flash-commit acknowledgement).
     ignore_reads: set[int] = field(default_factory=set)
+    # Registers whose writes are lost on the way (recorded in `writes`, but not applied).
+    ignore_writes: set[int] = field(default_factory=set)
     # One-shot replies: the next read of a register is answered with this value instead, or not
     # at all for None. The read has no other effect (a commit is not carried out).
     reply_once: dict[int, int | None] = field(default_factory=dict)
+    # Seconds without a byte from the host after which uncommitted writes are reverted
+    # (docs/PROTOCOL.md, "Saving configuration").
+    revert_after: float = 16.0
     lock: threading.Lock = field(default_factory=threading.Lock)
     _buf: bytearray = field(default_factory=bytearray)
+    _flash: dict[int, int] | None = None
+    _dirty: bool = False
+    _last_rx: float = 0.0
     pty: Pty | None = None
+
+    def reset(self) -> None:
+        """Boot the controller: load the committed config, or rewrite the firmware defaults
+        (with a filter runtime of 0) if the config block is blank."""
+        with self.lock:
+            self._buf.clear()
+            self._dirty = False
+            if self._flash is None:
+                return
+            if self._flash[0xFF] == CONFIG_BLOCK_BLANK:
+                self._flash = {r: DEFAULT_REGS[r] for r in PERSISTED_REGS}
+                self._flash[REG_FILTER_RUNTIME] = 0
+            self.regs.update(self._flash)
 
     def attach(self, link_path: Path) -> UnitSim:
         self.pty = Pty(link_path, self._on_data)
@@ -136,6 +171,16 @@ class UnitSim:
             self.pty.close()
 
     def _on_data(self, data: bytes) -> None:
+        now = time.monotonic()
+        with self.lock:
+            if (
+                self._dirty
+                and self._flash is not None
+                and now - self._last_rx >= self.revert_after
+            ):
+                self.regs.update(self._flash)
+                self._dirty = False
+            self._last_rx = now
         self._buf += data
         while True:
             while self._buf and self._buf[0] != 0xFF:
@@ -167,6 +212,8 @@ class UnitSim:
                 return None if value is None else bytes([value >> 8, value & 0xFF])
             if reg == REG_COMMIT:
                 self.commits += 1
+                self._flash = {r: self.regs[r] for r in PERSISTED_REGS}
+                self._dirty = False
                 value = 0xFFFF
             else:
                 value = self.regs.get(reg, 0)
@@ -175,11 +222,16 @@ class UnitSim:
     def _write(self, reg: int, value: int) -> None:
         with self.lock:
             self.writes.append((reg, value))
-            if not self.responding:
+            if not self.responding or reg in self.ignore_writes:
                 return
+            if reg != REG_FILTER_RESET and reg not in WRITABLE_REGS:
+                return
+            if self._flash is None:
+                self._flash = {r: self.regs[r] for r in PERSISTED_REGS}
+            self._dirty = True
             if reg == REG_FILTER_RESET:
                 self.regs[REG_FILTER_RUNTIME] = 0
-            elif reg in WRITABLE_REGS:
+            else:
                 self.regs[reg] = value
 
     def set(self, reg: int, value: int) -> None:

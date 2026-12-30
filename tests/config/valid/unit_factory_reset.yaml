@@ -1,0 +1,9 @@
+packages:
+  base: !include ../base.yaml
+
+ventilation_unit:
+  uart_id: controller_usb_uart
+  edit_mode:
+    name: Edit Mode
+  controller_factory_reset:
+    name: Controller Factory Reset
