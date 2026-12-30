@@ -53,6 +53,18 @@ void VentilationUnitComponent::update() {
 }
 
 void VentilationUnitComponent::loop() {
+  // usb_uart opens the bridge with DTR and RTS asserted, which holds the controller in reset with
+  // BOOT0 high. So a (re)connected bridge always needs the reset sequence: only that releases
+  // NRST with BOOT0 already low. It is a new start for the link, so the reset spacing that earlier
+  // failures built up starts over too.
+  const bool transport_ready = this->transport_ready_();
+  if (transport_ready && !this->transport_was_ready_) {
+    this->reset_attempted_ = false;
+    this->resets_in_row_ = 0;
+    this->disconnect_(0);
+  }
+  this->transport_was_ready_ = transport_ready;
+
   if (this->state_ == State::IDLE) {
     if (!this->application_ready_) {
       this->start_connect_if_ready_();
@@ -130,10 +142,24 @@ void VentilationUnitComponent::start_connect_if_ready_() {
   if (!this->transport_ready_() || !this->time_reached_(this->next_connect_attempt_))
     return;
 
-  if (!this->reset_attempted_)
+  if (this->reset_due_())
     this->start_app_reset_();
   else
     this->start_register_read_(REG_VERSION, State::WAIT_VERSION);
+}
+
+bool VentilationUnitComponent::reset_due_() const {
+  // Once after boot, so the controller is known to run its application whatever state the
+  // CP210X lines were left in.
+  if (!this->reset_attempted_)
+    return true;
+  if (this->failed_probes_ < PROBES_BEFORE_RESET)
+    return false;
+  if (this->resets_in_row_ == 0)
+    return true;
+  const uint8_t doublings = this->resets_in_row_ - 1;
+  const uint32_t interval = doublings >= 6 ? RESET_BACKOFF_MAX_MS : RESET_BACKOFF_MIN_MS << doublings;
+  return millis() - this->last_reset_ >= (interval < RESET_BACKOFF_MAX_MS ? interval : RESET_BACKOFF_MAX_MS);
 }
 
 // USB captures of the official app showed one USB transfer per protocol byte;
@@ -172,6 +198,12 @@ void VentilationUnitComponent::handle_sending_() {
 void VentilationUnitComponent::start_app_reset_() {
   ESP_LOGI(TAG, "Resetting ventilation controller into application");
   this->reset_attempted_ = true;
+  this->failed_probes_ = 0;
+  // The reset drops what was not committed, so there is nothing left to save.
+  this->commit_pending_ = false;
+  this->last_reset_ = millis();
+  if (this->resets_in_row_ < UINT8_MAX)
+    this->resets_in_row_++;
   this->discard_available();
   // RTS low keeps BOOT0 low. DTR high asserts NRST low.
   this->set_modem_lines_(true, false);
@@ -213,7 +245,14 @@ void VentilationUnitComponent::handle_version_() {
     this->firmware_version_text_sensor_->publish_state(buffer);
   }
   this->application_ready_ = true;
+  this->connected_since_ = millis();
   this->status_clear_warning();
+  if (this->commit_pending_) {
+    // The write is still in the controller's RAM (a reset would have cleared this flag).
+    ESP_LOGI(TAG, "Sending the unanswered configuration commit again");
+    this->start_register_read_(REG_COMMIT_CONFIG_TO_FLASH, State::WAIT_SAVE);
+    return;
+  }
   this->start_refresh_();
 }
 
@@ -224,6 +263,9 @@ void VentilationUnitComponent::start_refresh_() {
 
 void VentilationUnitComponent::start_next_refresh_read_() {
   if (this->refresh_index_ >= refresh_register_count_()) {
+    // Only a whole refresh counts as a working link: a controller that answers the version
+    // register and nothing after it still runs into the reset and the slow retry.
+    this->failed_probes_ = 0;
     this->state_ = State::IDLE;
     return;
   }
@@ -343,10 +385,22 @@ void VentilationUnitComponent::handle_write_() {
 }
 
 void VentilationUnitComponent::handle_save_() {
+  this->pump_response_();
+  if (this->response_pos_ < 2 && this->timed_out_()) {
+    // The write sits uncommitted in the controller's RAM, and polling would keep it there. Commit
+    // again on reconnect, so what the controller runs on is also what it has saved.
+    this->commit_pending_ = true;
+  }
   uint16_t ignored;
   if (!this->read_u16_response_or_timeout_(REG_COMMIT_CONFIG_TO_FLASH, &ignored))
     return;
   ESP_LOGI(TAG, "Configuration saved");
+  if (this->commit_pending_) {
+    // A commit repeated after a reconnect: read everything back rather than assume the write.
+    this->commit_pending_ = false;
+    this->start_refresh_();
+    return;
+  }
   if (this->current_command_.reg == REG_FILTER_REPLACEMENT_RESET) {
     this->start_register_read_(REG_FILTER_RUNTIME, State::WAIT_FILTER_RUNTIME_READBACK);
     return;
@@ -387,6 +441,11 @@ void VentilationUnitComponent::start_next_command_() {
 }
 
 void VentilationUnitComponent::start_read_(size_t len, uint32_t timeout_ms, State wait_state) {
+  // usb_uart stops receiving after a failed input transfer and only starts again on the next
+  // read. This component reads only once bytes are available, so without this empty read one USB
+  // error would leave it deaf while its writes and resets still reach the controller.
+  uint8_t none;
+  this->read_array(&none, 0);
   this->response_pos_ = 0;
   this->response_len_ = len;
   this->deadline_ = millis() + timeout_ms;
@@ -402,7 +461,12 @@ bool VentilationUnitComponent::read_u16_response_or_timeout_(uint8_t reg, uint16
   if (!this->timed_out_())
     return false;
 
-  ESP_LOGW(TAG, "Application firmware did not answer register 0x%02X", reg);
+  // Warn once per outage; the re-probes that follow would only repeat it.
+  if (this->failed_probes_ == 0) {
+    ESP_LOGW(TAG, "Application firmware did not answer register 0x%02X", reg);
+  } else {
+    ESP_LOGD(TAG, "Application firmware did not answer register 0x%02X", reg);
+  }
   this->status_set_warning();
   this->mark_application_lost_();
   return false;
@@ -410,12 +474,21 @@ bool VentilationUnitComponent::read_u16_response_or_timeout_(uint8_t reg, uint16
 
 void VentilationUnitComponent::mark_application_lost_() {
   if (this->application_ready_) {
-    ESP_LOGW(TAG, "Lost communication with ventilation controller; reconnecting");
+    if (this->failed_probes_ == 0) {
+      ESP_LOGW(TAG, "Lost communication with ventilation controller; reconnecting");
+    }
+    if (millis() - this->connected_since_ >= STABLE_CONNECTION_MS)
+      this->resets_in_row_ = 0;
   }
+  if (this->failed_probes_ < UINT8_MAX)
+    this->failed_probes_++;
+  this->disconnect_(this->failed_probes_ <= PROBES_BEFORE_RESET ? PROBE_RETRY_MS : PROBE_RETRY_SLOW_MS);
+}
+
+void VentilationUnitComponent::disconnect_(uint32_t retry_ms) {
   this->application_ready_ = false;
-  this->reset_attempted_ = false;
-  this->next_connect_attempt_ = millis() + 2000;
   this->command_read_ = this->command_write_;
+  this->next_connect_attempt_ = millis() + retry_ms;
   this->state_ = State::IDLE;
 }
 

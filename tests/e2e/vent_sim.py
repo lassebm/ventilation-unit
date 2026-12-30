@@ -120,6 +120,9 @@ class UnitSim:
     responding: bool = True
     # Registers whose reads go unanswered (e.g. 0x60, to withhold the flash-commit acknowledgement).
     ignore_reads: set[int] = field(default_factory=set)
+    # One-shot replies: the next read of a register is answered with this value instead, or not
+    # at all for None. The read has no other effect (a commit is not carried out).
+    reply_once: dict[int, int | None] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
     _buf: bytearray = field(default_factory=bytearray)
     pty: Pty | None = None
@@ -159,6 +162,9 @@ class UnitSim:
             self.reads.append(reg)
             if not self.responding or reg in self.ignore_reads:
                 return None
+            if reg in self.reply_once:
+                value = self.reply_once.pop(reg)
+                return None if value is None else bytes([value >> 8, value & 0xFF])
             if reg == REG_COMMIT:
                 self.commits += 1
                 value = 0xFFFF

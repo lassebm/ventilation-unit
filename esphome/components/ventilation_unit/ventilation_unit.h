@@ -111,6 +111,19 @@ class VentilationUnitComponent final : public PollingComponent, public uart::UAR
   static constexpr uint32_t RESPONSE_TIMEOUT_MS = 2000;
   static constexpr uint32_t RESET_PULSE_MS = 400;
   static constexpr uint32_t STARTUP_DELAY_MS = 800;
+  // Recovering a silent controller. A reset reboots the STM32, which restarts the fans, so it is
+  // the last resort: first re-probe the version register a few times without one, then reset, and
+  // space any further resets out from one minute up to one hour. The spacing only starts over once
+  // a connection has stayed up for a while, so a link that keeps dropping can't cause a reset each
+  // time either. Only a whole refresh counts as a working connection.
+  static constexpr uint8_t PROBES_BEFORE_RESET = 3;
+  static constexpr uint32_t PROBE_RETRY_MS = 2000;
+  // Longer than the 16 s of silence after which the controller reverts uncommitted writes
+  // (docs/PROTOCOL.md, "Saving configuration"), so probing never keeps one alive in its RAM.
+  static constexpr uint32_t PROBE_RETRY_SLOW_MS = 20000;
+  static constexpr uint32_t RESET_BACKOFF_MIN_MS = 60000;
+  static constexpr uint32_t RESET_BACKOFF_MAX_MS = 3600000;
+  static constexpr uint32_t STABLE_CONNECTION_MS = 600000;
   static constexpr uint8_t REFRESH_REGS[] = {
       REG_HUMIDITY_SENSOR_INPUT,            // 0-10 V humidity input
       REG_TEMPERATURE,                      // Temperature, encoded as C + 40
@@ -161,6 +174,13 @@ class VentilationUnitComponent final : public PollingComponent, public uart::UAR
   bool edit_mode_{false};
   bool application_ready_{false};
   bool reset_attempted_{false};
+  uint8_t failed_probes_{0};
+  uint8_t resets_in_row_{0};
+  uint32_t last_reset_{0};
+  uint32_t connected_since_{0};
+  bool transport_was_ready_{false};
+  // A commit went unanswered: send it again once the controller answers, so the write is saved.
+  bool commit_pending_{false};
   uint32_t next_connect_attempt_{0};
   State state_{State::IDLE};
   uint32_t deadline_{0};
@@ -190,6 +210,9 @@ class VentilationUnitComponent final : public PollingComponent, public uart::UAR
   bool transport_ready_() const { return this->parent_ != nullptr && this->parent_->is_connected(); }
 
   void start_connect_if_ready_();
+  // Stop talking to the controller, drop what is queued for it, and probe it again after `retry_ms`.
+  void disconnect_(uint32_t retry_ms);
+  bool reset_due_() const;
 
   void begin_send_();
   void handle_sending_();

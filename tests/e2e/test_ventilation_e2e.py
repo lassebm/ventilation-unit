@@ -170,8 +170,66 @@ async def test_reconnects_after_link_loss(rig):
         lambda: connects(n) >= 2,
         timeout=15,
     )
-    # Reconnecting resets the controller again.
-    assert len(n.log_lines("Modem lines: DTR=1 RTS=0")) >= 2
+    # A controller that answers again is picked up without another reset (a reset restarts the
+    # fans), so the only one is the reset at boot.
+    assert len(n.log_lines("Modem lines: DTR=1 RTS=0")) == 1
+
+
+async def test_unanswered_commit_is_sent_again_on_reconnect(rig):
+    """A write whose commit got no answer is in the controller's RAM only. The commit is repeated
+    once the controller answers again, without a reset."""
+    n = rig.node
+    await n.wait_for("freeze_protection_threshold", close(3), timeout=8)
+    n.switch("edit_mode", True)
+    await n.wait_for("edit_mode", True)
+    commits = rig.unit.commits
+    rig.unit.reply_once[0x60] = None
+    n.number("freeze_protection_threshold", 5)
+    await n.wait_log("did not answer register 0x60", timeout=8)
+    assert rig.unit.commits == commits
+    await n.wait_log("Sending the unanswered configuration commit again", timeout=8)
+    await wait_until(lambda: rig.unit.commits == commits + 1)
+    await n.wait_for("freeze_protection_threshold", close(5))
+    assert len(n.log_lines("Modem lines: DTR=1 RTS=0")) == 1
+
+
+async def test_controller_that_only_answers_the_probe_is_still_reset(rig):
+    """A controller that answers the version register but not the registers after it does not
+    count as connected: it is reset after the back-off, and warned about once."""
+    n = rig.node
+    rig.unit.ignore_reads.add(0x51)
+    await n.wait_log("did not answer register 0x51", timeout=10)
+    await wait_until(
+        lambda: len(n.log_lines("Modem lines: DTR=1 RTS=0")) >= 2, timeout=90
+    )
+    resets = n.log_lines("Modem lines: DTR=1 RTS=0")
+    assert resets[1][0] - resets[0][0] >= 55
+    live = n.live_log()
+    assert sum("[W]" in ln and "did not answer" in ln for ln in live) == 1
+    assert sum("Lost communication" in ln for ln in live) == 1
+
+
+async def test_silent_controller_is_not_reset_in_a_loop(rig):
+    """A controller that stays silent is re-probed, and reset again only after the back-off
+    (one minute after the previous reset), not on every attempt."""
+    n = rig.node
+    await n.wait_log("Connected to ventilation firmware v2.4", timeout=8)
+    rig.unit.responding = False
+    await n.wait_log("did not answer register", timeout=8)
+    probes_before = rig.unit.reads.count(0xFF)
+    await wait_until(
+        lambda: len(n.log_lines("Modem lines: DTR=1 RTS=0")) >= 2, timeout=90
+    )
+    resets = n.log_lines("Modem lines: DTR=1 RTS=0")
+    gap = resets[1][0] - resets[0][0]
+    assert gap >= 55, f"second reset {gap:.1f} s after the first (expected >= 60 s)"
+    # It kept probing the version register in between, without resetting.
+    assert rig.unit.reads.count(0xFF) - probes_before >= 3
+    # The outage is warned about once, not once per probe.
+    assert sum("[W]" in ln and "did not answer" in ln for ln in n.live_log()) == 1
+    rig.unit.responding = True
+    await wait_until(lambda: connects(n) >= 2, timeout=30)
+    assert len(n.log_lines("Modem lines: DTR=1 RTS=0")) == 2
 
 
 # --- ventilation_panel_bridge (600-baud panel link) -------------------------------------------
