@@ -115,7 +115,14 @@ class VentilationUnitComponent final : public PollingComponent, public uart::UAR
   // Written to REG_VERSION, which doubles as the config block's validity marker.
   static constexpr uint16_t CONFIG_BLOCK_BLANK = 0xFFFF;
   static constexpr uint32_t INTER_BYTE_DELAY_MS = 2;
-  static constexpr uint32_t RESPONSE_TIMEOUT_MS = 2000;
+#ifdef VENTILATION_UNIT_TEST_TIMING
+  // The test suite's build: the same behaviour with every wait below at a quarter, so its tests
+  // don't sit through the real ones. Its simulated controller is sped up to match.
+  static constexpr uint32_t TIMING_DIVISOR = 4;
+#else
+  static constexpr uint32_t TIMING_DIVISOR = 1;
+#endif
+  static constexpr uint32_t RESPONSE_TIMEOUT_MS = 2000 / TIMING_DIVISOR;
   static constexpr uint32_t RESET_PULSE_MS = 400;
   static constexpr uint32_t STARTUP_DELAY_MS = 800;
   // Recovering a silent controller. A reset reboots the STM32, which restarts the fans, so it is
@@ -124,13 +131,13 @@ class VentilationUnitComponent final : public PollingComponent, public uart::UAR
   // a connection has stayed up for a while, so a link that keeps dropping can't cause a reset each
   // time either. Only a whole refresh counts as a working connection.
   static constexpr uint8_t PROBES_BEFORE_RESET = 3;
-  static constexpr uint32_t PROBE_RETRY_MS = 2000;
+  static constexpr uint32_t PROBE_RETRY_MS = 2000 / TIMING_DIVISOR;
   // Longer than the 16 s of silence after which the controller reverts uncommitted writes
   // (docs/PROTOCOL.md, "Saving configuration"), so probing never keeps one alive in its RAM.
-  static constexpr uint32_t PROBE_RETRY_SLOW_MS = 20000;
-  static constexpr uint32_t RESET_BACKOFF_MIN_MS = 60000;
-  static constexpr uint32_t RESET_BACKOFF_MAX_MS = 3600000;
-  static constexpr uint32_t STABLE_CONNECTION_MS = 600000;
+  static constexpr uint32_t PROBE_RETRY_SLOW_MS = 20000 / TIMING_DIVISOR;
+  static constexpr uint32_t RESET_BACKOFF_MIN_MS = 60000 / TIMING_DIVISOR;
+  static constexpr uint32_t RESET_BACKOFF_MAX_MS = 3600000 / TIMING_DIVISOR;
+  static constexpr uint32_t STABLE_CONNECTION_MS = 600000 / TIMING_DIVISOR;
   static constexpr uint8_t REFRESH_REGS[] = {
       REG_HUMIDITY_SENSOR_INPUT,            // 0-10 V humidity input
       REG_TEMPERATURE,                      // Temperature, encoded as C + 40

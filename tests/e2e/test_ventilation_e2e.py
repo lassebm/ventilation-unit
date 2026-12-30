@@ -6,8 +6,12 @@ import asyncio
 import math
 
 import pytest
+from vent_sim import TIMING_DIVISOR
 
 pytestmark = pytest.mark.asyncio
+
+# The first spacing between two recovery resets: one minute, scaled like the rest of the test build.
+RESET_BACKOFF = 60 / TIMING_DIVISOR
 
 
 def close(v: float, tol: float = 0.01):
@@ -330,7 +334,7 @@ async def test_controller_that_only_answers_the_probe_is_still_reset(rig):
         lambda: len(n.log_lines("Modem lines: DTR=1 RTS=0")) >= 2, timeout=90
     )
     resets = n.log_lines("Modem lines: DTR=1 RTS=0")
-    assert resets[1][0] - resets[0][0] >= 55
+    assert resets[1][0] - resets[0][0] >= 0.9 * RESET_BACKOFF
     live = n.live_log()
     assert sum("[W]" in ln and "did not answer" in ln for ln in live) == 1
     assert sum("Lost communication" in ln for ln in live) == 1
@@ -338,7 +342,7 @@ async def test_controller_that_only_answers_the_probe_is_still_reset(rig):
 
 async def test_silent_controller_is_not_reset_in_a_loop(rig):
     """A controller that stays silent is re-probed, and reset again only after the back-off
-    (one minute after the previous reset), not on every attempt."""
+    (one minute after the previous reset, scaled for the test build), not on every attempt."""
     n = rig.node
     await n.wait_log("Connected to ventilation firmware v2.4", timeout=8)
     rig.unit.responding = False
@@ -349,7 +353,7 @@ async def test_silent_controller_is_not_reset_in_a_loop(rig):
     )
     resets = n.log_lines("Modem lines: DTR=1 RTS=0")
     gap = resets[1][0] - resets[0][0]
-    assert gap >= 55, f"second reset {gap:.1f} s after the first (expected >= 60 s)"
+    assert gap >= 0.9 * RESET_BACKOFF, f"second reset {gap:.1f} s after the first"
     # It kept probing the version register in between, without resetting.
     assert rig.unit.reads.count(0xFF) - probes_before >= 3
     # The outage is warned about once, not once per probe.

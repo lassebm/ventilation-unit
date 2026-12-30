@@ -28,6 +28,10 @@ import threading
 import time
 import tty
 
+# The host build runs the component's waits at a quarter (VENTILATION_UNIT_TEST_TIMING, set in
+# configs/host-basic.yaml); the simulated controller and the tests' expectations follow.
+TIMING_DIVISOR = 4
+
 # Firmware fallback defaults (docs/PROTOCOL.md register map) plus plausible runtime values.
 DEFAULT_REGS: dict[int, int] = {
     0x10: 0,
@@ -141,7 +145,7 @@ class UnitSim:
     reply_once: dict[int, int | None] = field(default_factory=dict)
     # Seconds without a byte from the host after which uncommitted writes are reverted
     # (docs/PROTOCOL.md, "Saving configuration").
-    revert_after: float = 16.0
+    revert_after: float = 16.0 / TIMING_DIVISOR
     lock: threading.Lock = field(default_factory=threading.Lock)
     _buf: bytearray = field(default_factory=bytearray)
     _flash: dict[int, int] | None = None

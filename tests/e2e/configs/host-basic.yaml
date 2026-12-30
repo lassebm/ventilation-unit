@@ -3,6 +3,9 @@
 esphome:
   name: ventilation-unit-test
   friendly_name: "Ventilation Test"
+  platformio_options:
+    build_flags:
+      - -DVENTILATION_UNIT_TEST_TIMING  # the component's waits at a quarter
 
 host:
 
